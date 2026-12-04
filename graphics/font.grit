@@ -1,0 +1,3 @@
+# Font sheet: 8 bits per pixel bitmap (palette index per pixel), no palette.
+# Index 0 = transparent, any other index = ink (tinted at draw time).
+-gb -gB8 -p!

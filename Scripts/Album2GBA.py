@@ -1,91 +1,143 @@
+"""
+Generates source/Album.h from the .raw songs in the AAS_Data folder.
+
+If the Album folder has songs, it first converts them (and the cover) into
+AAS_Data with ImportAlbum.py, so dropping an album there and running make is
+enough.
+
+make runs this script automatically before every build (see ALBUM_ARGS in the
+Makefile), but it can also be run by hand from the root folder of the project:
+
+    py Scripts\\Album2GBA.py [--title "Album title"]
+
+Song files must be named <Group>_<NN>_<Song_name>.raw (see AlbumNames.py).
+Files with accents, spaces or symbols are renamed to a valid C name, because
+conv2aas uses the file name to build the C symbols of each song.
+
+Album.h is only rewritten when its content changes, so make doesn't recompile
+the program if nothing changed.
+"""
+import argparse
 import glob
 import os
-import argparse
 import sys
-import unicodedata
+from collections import Counter
 
-def strip_accents(text):
-    nfkd = unicodedata.normalize('NFKD', text)
-    return ''.join(c for c in nfkd if not unicodedata.combining(c))
+from AlbumNames import safe_name, split_song_name, to_ascii
+from ImportAlbum import import_album
 
-parser = argparse.ArgumentParser()
-parser.add_argument("-x", type=int, help="Text start position in X", required = False, default = 5)
-parser.add_argument("-y", type=int, help="Text start position in Y", required = False, default = 5)
-parser.add_argument("-s", type=int, help="Text separartion", required = False, default = 10)
-args = parser.parse_args()
-
-x_start_position = args.x
-y_start_position = args.y
-text_separation = args.s
-
-files = []
-album_folder = os.path.abspath("AAS_Data")
-for file in glob.glob(os.path.join(album_folder, "*.raw")):
-    files.append(file)
-
-song_number = len(files)
-
-if song_number == 0:
-    print("[ERROR]: album files not found!")
-    sys.exit()
-
-file_names = []
-song_names = []
-max_text_size = 0
-for file in files:
-    dir_path = os.path.dirname(file)
-    file_name_ext = os.path.basename(file)
-    file_name = strip_accents(os.path.splitext(file_name_ext)[0])
-    song_name = file_name.split('_', 2)[-1]
-    song_name = strip_accents(song_name.replace('_', ' ').upper())
-
-    old_path = os.path.join(dir_path, file_name_ext)
-    new_path = os.path.join(dir_path, file_name + ".raw")
-    os.rename(old_path, new_path)
-
-    text_size = len(song_name)
-    if text_size > max_text_size:
-        max_text_size = text_size
-
-    file_names.append(file_name)
-    song_names.append(song_name)
-
-max_text_size += 1
-album_output_path = "source/Album.h"
-
-with open(album_output_path, "w") as file:
-    file.write("#ifndef ALBUM_H\n")
-    file.write("#define ALBUM_H\n\n")
-    
-    file.write("/* Script Generated Header*/\n")
-    file.write("/* Album Data */\n\n")
-    
-    file.write("#include \"../AAS_Data.h\"\n\n")
-
-    file.write(f"#define SONGNUMBER {song_number}\n")
-    file.write(f"#define TITLEMAXSIZE {max_text_size}\n\n")
-
-    file.write("const AAS_s8* SongStart[SONGNUMBER];\n")
-    file.write("const AAS_s8* SongEnd[SONGNUMBER];\n\n")
-
-    file.write(f"const unsigned char PositionXTitleStart = {x_start_position};\n")
-    file.write(f"const unsigned char PositionYTitleStart = {y_start_position};\n")
-    file.write(f"const unsigned char SongTitleSeparation = {text_separation};\n\n")
-
-    file.write("const char SongTitle[SONGNUMBER][TITLEMAXSIZE] = {\n")
-    for song in song_names:
-        file.write(f"   \"{song}*\",\n")
-    file.write("};\n\n")
-    
-    file.write("void InitAlbum() {\n")
-
-    for index in range(song_number):
-        file.write(f"   SongStart[{index}] = AAS_DATA_SFX_START_{file_names[index]};\n")
-    for index in range(song_number):
-        file.write(f"   SongEnd[{index}] = AAS_DATA_SFX_END_{file_names[index]};\n")
-    file.write("}\n\n")
+DEFAULT_TITLE = "GBA MUSIC"
+ALBUM_FOLDER = "AAS_Data"
+OUTPUT_PATH = os.path.join("source", "Album.h")
 
 
-    file.write("#endif")
+def c_string(text):
+    return text.replace("\\", "\\\\").replace('"', '\\"')
 
-print(f"Album data saved to {album_output_path}")
+
+def rename_to_safe_names(files):
+    """Renames the files whose name isn't a valid C name. Returns the new paths."""
+    result = []
+    for path in files:
+        folder = os.path.dirname(path)
+        name = os.path.splitext(os.path.basename(path))[0]
+        new_name = safe_name(name) or "Song"
+        new_path = os.path.join(folder, new_name + ".raw")
+        if new_path != path:
+            if os.path.exists(new_path):
+                print(f"[ERROR]: can't rename '{name}.raw', '{new_name}.raw' already exists")
+                sys.exit(1)
+            print(f"Renamed '{name}.raw' -> '{new_name}.raw'")
+            os.rename(path, new_path)
+        result.append(new_path)
+    return sorted(result, key=track_order)
+
+
+def track_order(path):
+    """Sorts by track number (so albums with several groups keep their order), then by name."""
+    name = os.path.splitext(os.path.basename(path))[0]
+    _, track, _ = split_song_name(name)
+    return (track if track is not None else 100, name.lower())
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Generate source/Album.h from the .raw files in AAS_Data")
+    parser.add_argument("--title", help="Album title for the start screen "
+                                         "(default: the album tag of the Album folder songs, or the group name)")
+    parser.add_argument("--group", help="Group name for the songs of the Album folder (default: the artist tags)")
+    parser.add_argument("--ffmpeg", help="Path to the ffmpeg executable (for the Album folder)")
+    args = parser.parse_args()
+
+    tag_title = import_album(args.group, args.ffmpeg)
+
+    files = glob.glob(os.path.join(ALBUM_FOLDER, "*.raw"))
+    if not files:
+        print(f"[ERROR]: no .raw songs found in {ALBUM_FOLDER}!")
+        sys.exit(1)
+
+    files = rename_to_safe_names(files)
+
+    file_names = []
+    song_titles = []
+    groups = Counter()
+    for path in files:
+        file_name = os.path.splitext(os.path.basename(path))[0]
+        group, track, title = split_song_name(file_name)
+        if group is None:
+            print(f"[WARNING]: '{file_name}.raw' doesn't follow the <Group>_<NN>_<Song_name> format")
+        else:
+            groups[group] += 1
+
+        file_names.append(file_name)
+        song_titles.append(title)
+
+    if args.title:
+        album_title = args.title
+    elif tag_title:
+        album_title = tag_title
+    elif groups:
+        album_title = groups.most_common(1)[0][0].replace("_", " ")
+    else:
+        album_title = DEFAULT_TITLE
+    album_title = to_ascii(album_title) or DEFAULT_TITLE   # The font only has ASCII characters
+
+    lines = [
+        "#ifndef ALBUM_H",
+        "#define ALBUM_H",
+        "",
+        "/* Generated by Scripts/Album2GBA.py from the songs in AAS_Data, don't edit it by hand */",
+        "",
+        "#include \"../AAS_Data.h\"",
+        "",
+        f"#define SONGNUMBER {len(files)}",
+        "",
+        "static const AAS_s8* SongStart[SONGNUMBER];",
+        "static const AAS_s8* SongEnd[SONGNUMBER];",
+        "",
+        f"static const char AlbumTitle[] = \"{c_string(album_title)}\";",
+        "",
+        "static const char *const SongTitle[SONGNUMBER] = {",
+    ]
+    lines += [f"   \"{c_string(title)}\"," for title in song_titles]
+    lines += ["};", "", "static void InitAlbum(void) {"]
+    lines += [f"   SongStart[{i}] = AAS_DATA_SFX_START_{name};" for i, name in enumerate(file_names)]
+    lines += [f"   SongEnd[{i}] = AAS_DATA_SFX_END_{name};" for i, name in enumerate(file_names)]
+    lines += ["}", "", "#endif", ""]
+    content = "\n".join(lines)
+
+    try:
+        with open(OUTPUT_PATH, encoding="utf-8") as file:
+            if file.read() == content:
+                print(f"{OUTPUT_PATH} is up to date ({len(files)} songs)")
+                return
+    except FileNotFoundError:
+        pass
+
+    with open(OUTPUT_PATH, "w", encoding="utf-8", newline="\n") as file:
+        file.write(content)
+
+    print(f"Album '{album_title}' saved to {OUTPUT_PATH} ({len(files)} songs)")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,2 @@
+# Mode 3 background: 240x160 bitmap, 16 bits per pixel, no palette
+-gb -gB16 -p!
